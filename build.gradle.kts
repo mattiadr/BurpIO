@@ -12,6 +12,7 @@ repositories {
 
 dependencies {
     implementation(kotlin("stdlib"))
+    implementation("io.github.java-diff-utils:java-diff-utils:4.12")
     compileOnly("net.portswigger.burp.extensions:montoya-api:2026.7")
 }
 

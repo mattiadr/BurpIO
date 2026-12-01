@@ -9,40 +9,27 @@ import burp.api.montoya.http.message.params.HttpParameter
 import burp.api.montoya.http.message.params.HttpParameterType
 import burp.api.montoya.http.message.requests.HttpRequest
 import burp.api.montoya.http.message.responses.HttpResponse
+import burp.api.montoya.ui.Theme
 import burp.api.montoya.ui.editor.EditorOptions
+import com.github.difflib.DiffUtils
+import com.github.difflib.text.DiffRow
+import com.github.difflib.text.DiffRowGenerator
 import com.mattiadr.burpIO.AppContext
-import java.awt.BorderLayout
-import java.awt.Color
-import java.awt.Component
-import java.awt.Dimension
-import java.awt.FlowLayout
-import java.awt.GridBagConstraints
-import java.awt.GridBagLayout
-import java.awt.Insets
-import java.awt.Rectangle
+import com.mattiadr.burpIO.Settings
+import com.mattiadr.burpIO.contextMenu.RequestTamper.DIFF_MARK_END
+import com.mattiadr.burpIO.contextMenu.RequestTamper.DIFF_MARK_START
+import com.mattiadr.burpIO.contextMenu.RequestTamper.tamperAndReplay
+import java.awt.*
 import java.awt.event.InputEvent
 import java.awt.event.KeyEvent
-import javax.swing.JButton
-import javax.swing.JComboBox
-import javax.swing.JComponent
-import javax.swing.JDialog
-import javax.swing.JFrame
-import javax.swing.JLabel
-import javax.swing.JMenuItem
-import javax.swing.JPanel
-import javax.swing.JScrollPane
-import javax.swing.JSplitPane
-import javax.swing.JTabbedPane
-import javax.swing.JTable
-import javax.swing.JTextField
-import javax.swing.KeyStroke
-import javax.swing.ListSelectionModel
-import javax.swing.Scrollable
-import javax.swing.SwingConstants
-import javax.swing.SwingUtilities
+import javax.swing.*
 import javax.swing.table.AbstractTableModel
 import javax.swing.table.DefaultTableCellRenderer
 import javax.swing.table.TableRowSorter
+import javax.swing.text.DefaultStyledDocument
+import javax.swing.text.SimpleAttributeSet
+import javax.swing.text.StyleConstants
+import javax.swing.text.StyledDocument
 
 // toString() returns the display label so the combo boxes show it instead of the enum name (robust even
 // when Burp's theming resets a custom cell renderer).
@@ -265,11 +252,94 @@ object RequestTamper {
 	}
 
 	/** Fixed table columns for the results window. */
-	private val RESULT_COLUMNS = listOf("#", "Host", "Method", "Path", "Status", "Length")
+	private val RESULT_COLUMNS = listOf("#", "Host", "Method", "Path", "Status", "Length", "Changes")
 	private const val STATUS_QUEUED = "queued"
 
 	/** Foreground used to highlight a Status/Length cell whose value changed from the original. */
 	private val CHANGED_CELL_COLOR = Color(0xDB, 0x61, 0x2F)
+
+	// --- unified response diff (Diff tab) ---
+	// Sentinel characters wrapping the inline-changed spans within a diff line (private-use area, so they
+	// will not collide with response content); the renderer turns them into the strong intraline highlight.
+	private const val DIFF_MARK_START = '\uE000'
+	private const val DIFF_MARK_END = '\uE001'
+	// the diff size limits (overall diff size, and the per-line limit above which intraline highlighting is
+	// skipped) live in Settings: Settings.requestTamper_maxDiffSize / requestTamper_maxInlineDiffLine
+	private const val CHANGES_TOO_LARGE = "too large"
+	// inline splitter: tokenize on whitespace runs, JSON structural characters, and other runs, so changes
+	// are isolated even in single-line (e.g. minified JSON) bodies
+	private val DIFF_INLINE_TOKEN = Regex("""\s+|["{}\[\]:,]|[^\s"{}\[\]:,]+""")
+	private val diffGenerator: DiffRowGenerator = DiffRowGenerator.create()
+		.showInlineDiffs(true)
+		.reportLinesUnchanged(true)
+		.mergeOriginalRevised(false)
+		.lineNormalizer { it }  // keep response text verbatim (no HTML escaping)
+		.inlineDiffBySplitter { line -> DIFF_INLINE_TOKEN.findAll(line).map { it.value }.toList() }
+		.oldTag { open -> if (open) DIFF_MARK_START.toString() else DIFF_MARK_END.toString() }
+		.newTag { open -> if (open) DIFF_MARK_START.toString() else DIFF_MARK_END.toString() }
+		.build()
+	// fallback generator used when a line is too long: line-level diff only, no intraline computation
+	private val diffGeneratorPlain: DiffRowGenerator = DiffRowGenerator.create()
+		.showInlineDiffs(false)
+		.reportLinesUnchanged(true)
+		.mergeOriginalRevised(false)
+		.lineNormalizer { it }
+		.build()
+
+	/** Whether [text] contains a line long enough that intraline diffing would be too costly. */
+	private fun hasLongLine(text: String): Boolean {
+		val limit = Settings.requestTamper_maxInlineDiffLine
+		return text.lineSequence().any { it.length > limit }
+	}
+
+	/** Added/removed line counts between two responses (git-style), ignoring the volatile Date header. */
+	private class LineChanges(val added: Int, val removed: Int)
+
+	/**
+	 * Splits a full response into lines for the Changes count, dropping the Date header (which changes on
+	 * every request and would otherwise count as a spurious difference). Only the header section is scanned,
+	 * so a body line that happens to start with "Date:" is left untouched. The Response Diff panel keeps the
+	 * Date header; only this count ignores it.
+	 */
+	private fun diffLines(responseText: String): List<String> {
+		val lines = responseText.lines()
+		val out = ArrayList<String>(lines.size)
+		var inHeaders = true
+		for (line in lines) {
+			if (inHeaders && line.isEmpty()) inHeaders = false
+			if (inHeaders && line.startsWith("Date:", ignoreCase = true)) continue
+			out.add(line)
+		}
+		return out
+	}
+
+	/** Whether [requestResponse]'s response exceeds the diff size limit (so diffing must be skipped). */
+	private fun isResponseTooLargeToDiff(requestResponse: HttpRequestResponse): Boolean =
+		(requestResponse.response()?.toByteArray()?.length() ?: 0) > Settings.requestTamper_maxDiffSize
+
+	/** Error message for the Response Diff panel, naming the current size limit. */
+	private fun diffTooLargeMessage(): String {
+		val bytes = Settings.requestTamper_maxDiffSize
+		val limit = when {
+			bytes >= 1_000_000 -> "${bytes / 1_000_000} MB"
+			bytes >= 1_000 -> "${bytes / 1_000} KB"
+			else -> "$bytes B"
+		}
+		return "Response too large to diff (limit $limit)."
+	}
+
+	/** Counts the added/removed lines between the original and tampered responses (Date header ignored). */
+	private fun computeLineChanges(original: HttpRequestResponse, tampered: HttpRequestResponse): LineChanges {
+		val a = original.response()?.toString() ?: ""
+		val b = tampered.response()?.toString() ?: ""
+		var added = 0
+		var removed = 0
+		for (delta in DiffUtils.diff(diffLines(a), diffLines(b)).deltas) {
+			removed += delta.source.size()
+			added += delta.target.size()
+		}
+		return LineChanges(added, removed)
+	}
 
 	/**
 	 * Backing model for the results table. Each row pairs an original request/response with its tampered
@@ -282,6 +352,8 @@ object RequestTamper {
 		private class Entry(val original: HttpRequestResponse) {
 			var tampered: HttpRequestResponse? = null
 			var failure: String? = null
+			var changes: LineChanges? = null
+			var diffTooLarge = false
 		}
 
 		private val entries = ArrayList(initial.map { Entry(it) })
@@ -290,6 +362,11 @@ object RequestTamper {
 		fun setTampered(id: Int, requestResponse: HttpRequestResponse) {
 			val entry = entries.getOrNull(id) ?: return
 			entry.tampered = requestResponse
+			if (isResponseTooLargeToDiff(entry.original) || isResponseTooLargeToDiff(requestResponse)) {
+				entry.diffTooLarge = true
+			} else {
+				entry.changes = computeLineChanges(entry.original, requestResponse)
+			}
 			fireTableRowsUpdated(id, id)
 		}
 
@@ -317,8 +394,17 @@ object RequestTamper {
 				3 -> request.path()
 				4 -> statusCell(entry)
 				5 -> lengthCell(entry)
+				6 -> changesCell(entry)
 				else -> ""
 			}
+		}
+
+		/** Empty until tampered; "too large" past the size limit; else git-style "+added -removed", or "0". */
+		private fun changesCell(entry: Entry): String {
+			if (entry.diffTooLarge) return CHANGES_TOO_LARGE
+			val changes = entry.changes ?: return ""
+			if (changes.added == 0 && changes.removed == 0) return "0"
+			return "+${changes.added} -${changes.removed}"
 		}
 
 		/** The failure reason if it failed; else "queued" until tampered; then the status code, or "original -> new". */
@@ -365,6 +451,15 @@ object RequestTamper {
 			return original != (tampered.response()?.statusCode() ?: return false)
 		}
 
+		/** Whether the tampered response has any changed lines (Date ignored) for [rowIndex]. */
+		fun hasChanges(rowIndex: Int): Boolean {
+			val changes = entries[rowIndex].changes ?: return false
+			return changes.added != 0 || changes.removed != 0
+		}
+
+		/** Whether diffing was skipped for [rowIndex] because a response exceeds the size limit. */
+		fun isDiffTooLarge(rowIndex: Int): Boolean = entries[rowIndex].diffTooLarge
+
 		/** Whether the tampered response length differs from the original for [rowIndex]. */
 		fun isLengthChanged(rowIndex: Int): Boolean {
 			val entry = entries[rowIndex]
@@ -390,11 +485,35 @@ object RequestTamper {
 		private val tamperedRequestEditor = AppContext.userInterface.createHttpRequestEditor(EditorOptions.READ_ONLY)
 		private val originalResponseEditor = AppContext.userInterface.createHttpResponseEditor(EditorOptions.READ_ONLY)
 		private val tamperedResponseEditor = AppContext.userInterface.createHttpResponseEditor(EditorOptions.READ_ONLY)
+
+		// unified diff of the two responses, git-style: removed lines red, added lines green, with a
+		// stronger background on the exact intraline change
+		private val diffTextPane = JTextPane().apply {
+			isEditable = false
+			font = AppContext.userInterface.currentEditorFont()
+		}
+		private val diffDark = AppContext.userInterface.currentTheme() == Theme.DARK
+		private val diffContext = SimpleAttributeSet()
+		private val diffDel = diffStyle(if (diffDark) Color(0xF8, 0x81, 0x70) else Color(0xB3, 0x1D, 0x28), null)
+		private val diffDelStrong = diffStyle(
+			if (diffDark) Color(0xF8, 0x81, 0x70) else Color(0xB3, 0x1D, 0x28),
+			if (diffDark) Color(0x5A, 0x1D, 0x24) else Color(0xFF, 0xD7, 0xD5),
+		)
+		private val diffIns = diffStyle(if (diffDark) Color(0x7E, 0xE7, 0x87) else Color(0x0A, 0x7D, 0x33), null)
+		private val diffInsStrong = diffStyle(
+			if (diffDark) Color(0x7E, 0xE7, 0x87) else Color(0x0A, 0x7D, 0x33),
+			if (diffDark) Color(0x1B, 0x4D, 0x2E) else Color(0xCC, 0xFF, 0xD8),
+		)
+		// cached rendered diff per model row (the responses never change once set), so switching rows is
+		// instant instead of re-diffing on the EDT every time
+		private val diffDocCache = HashMap<Int, StyledDocument>()
+
 		private val detailPane = JTabbedPane().apply {
 			preferredSize = Dimension(850, 400)
 			addTab("Requests", horizontalSplit(originalRequestEditor.uiComponent(), tamperedRequestEditor.uiComponent()))
 			addTab("Responses", horizontalSplit(originalResponseEditor.uiComponent(), tamperedResponseEditor.uiComponent()))
-			selectedIndex = 1  // default focus on the Response tab
+			addTab("Response Diff", JScrollPane(diffTextPane))
+			selectedIndex = 1  // default focus on the Responses tab
 		}
 
 		init {
@@ -422,6 +541,14 @@ object RequestTamper {
 			}
 			// Length: highlighted when it changed, else default
 			val lengthRenderer = stateColorRenderer { r -> if (model.isLengthChanged(r)) CHANGED_CELL_COLOR else null }
+			// Changes: grey when too large to diff, highlighted when there are changed lines, else default
+			val changesRenderer = stateColorRenderer { r ->
+				when {
+					model.isDiffTooLarge(r) -> Color.GRAY
+					model.hasChanges(r) -> CHANGED_CELL_COLOR
+					else -> null
+				}
+			}
 			// status sorting: changed rows (shown as "original -> new") come first, then unchanged ones,
 			// each group ordered alphabetically
 			val statusComparator = Comparator<String> { a, b ->
@@ -437,11 +564,20 @@ object RequestTamper {
 				val bChanged = b.startsWith("+") || b.startsWith("-")
 				if (aChanged != bChanged) (if (aChanged) -1 else 1) else lengthValue(a).compareTo(lengthValue(b))
 			}
+			// changes sorting: rows with changed lines (shown as "+n -m") come first, then unchanged ones,
+			// each group ordered by the total number of changed lines
+			val changesTotal = { s: String -> s.split(" ").sumOf { it.drop(1).toIntOrNull() ?: 0 } }
+			val changesComparator = Comparator<String> { a, b ->
+				val aChanged = a.startsWith("+")
+				val bChanged = b.startsWith("+")
+				if (aChanged != bChanged) (if (aChanged) -1 else 1) else changesTotal(a).compareTo(changesTotal(b))
+			}
 			val table = JTable(model).apply {
 				setSelectionMode(ListSelectionModel.SINGLE_SELECTION)
 				rowSorter = TableRowSorter(model).apply {
 					setComparator(4, statusComparator)
 					setComparator(5, lengthComparator)
+					setComparator(6, changesComparator)
 				}
 				// column widths: # and method are capped thin; the rest share the extra, mostly to path
 				columnModel.getColumn(0).apply { preferredWidth = 40; maxWidth = 60; cellRenderer = leftRenderer } // #
@@ -450,6 +586,7 @@ object RequestTamper {
 				columnModel.getColumn(3).preferredWidth = 400                                         // Path
 				columnModel.getColumn(4).apply { preferredWidth = 70; cellRenderer = statusRenderer } // Status
 				columnModel.getColumn(5).apply { preferredWidth = 70; cellRenderer = lengthRenderer } // Length
+				columnModel.getColumn(6).apply { preferredWidth = 90; cellRenderer = changesRenderer } // Changes
 				(tableHeader.defaultRenderer as? JLabel)?.horizontalAlignment = SwingConstants.LEFT
 			}
 
@@ -493,6 +630,79 @@ object RequestTamper {
 			tamperedRequestEditor.request = tampered?.request() ?: HttpRequest.httpRequest()
 			originalResponseEditor.response = original?.response() ?: HttpResponse.httpResponse()
 			tamperedResponseEditor.response = tampered?.response() ?: HttpResponse.httpResponse()
+			diffTextPane.document = diffDocumentFor(modelRow, original, tampered)
+			diffTextPane.caretPosition = 0
+		}
+
+		/**
+		 * Returns the unified-diff document for [modelRow], rendering it once and caching it (the original
+		 * and tampered responses never change after the result arrives, so switching rows is then instant).
+		 */
+		private fun diffDocumentFor(
+			modelRow: Int?, original: HttpRequestResponse?, tampered: HttpRequestResponse?,
+		): StyledDocument {
+			if (original == null) return messageDoc("")  // no selection
+			val tamperedResponse = tampered?.response() ?: return messageDoc("No tampered response yet.")
+			if (modelRow != null && model.isDiffTooLarge(modelRow)) return messageDoc(diffTooLargeMessage())
+			modelRow?.let { diffDocCache[it] }?.let { return it }
+			val doc = DefaultStyledDocument()
+			renderDiffInto(doc, original.response()?.toString() ?: "", tamperedResponse.toString())
+			if (modelRow != null) diffDocCache[modelRow] = doc
+			return doc
+		}
+
+		/** A document containing a single [text] message (empty = blank). */
+		private fun messageDoc(text: String): StyledDocument = DefaultStyledDocument().apply {
+			if (text.isNotEmpty()) insertString(0, text, diffContext)
+		}
+
+		/** Renders the unified diff of responses [a] (original) and [b] (tampered) into [doc]. */
+		private fun renderDiffInto(doc: StyledDocument, a: String, b: String) {
+			// fall back to line-level diffing (no intraline highlight) when a line is too long to diff cheaply
+			val generator = if (hasLongLine(a) || hasLongLine(b)) diffGeneratorPlain else diffGenerator
+			for (row in generator.generateDiffRows(a.lines(), b.lines())) {
+				when (row.tag) {
+					DiffRow.Tag.INSERT -> appendDiffLine(doc, "+", row.newLine, diffIns, diffInsStrong)
+					DiffRow.Tag.DELETE -> appendDiffLine(doc, "-", row.oldLine, diffDel, diffDelStrong)
+					DiffRow.Tag.CHANGE -> {
+						appendDiffLine(doc, "-", row.oldLine, diffDel, diffDelStrong)
+						appendDiffLine(doc, "+", row.newLine, diffIns, diffInsStrong)
+					}
+					else -> appendDiffLine(doc, " ", row.oldLine, diffContext, diffContext)  // EQUAL
+				}
+			}
+		}
+
+		/**
+		 * Appends one diff line to [doc] with a [prefix] sign. [base] styles the whole line; [strong] styles
+		 * the intraline-changed spans delimited by [DIFF_MARK_START]/[DIFF_MARK_END] markers in [text].
+		 */
+		private fun appendDiffLine(
+			doc: StyledDocument, prefix: String, text: String, base: SimpleAttributeSet, strong: SimpleAttributeSet,
+		) {
+			// non-breaking space so the prefix never wraps onto its own line before a long (unbreakable) line
+			doc.insertString(doc.length, "$prefix\u00A0", base)
+			val segment = StringBuilder()
+			var inMark = false
+			fun flush() {
+				if (segment.isNotEmpty()) {
+					doc.insertString(doc.length, segment.toString(), if (inMark) strong else base)
+					segment.setLength(0)
+				}
+			}
+			for (ch in text) when (ch) {
+				DIFF_MARK_START -> { flush(); inMark = true }
+				DIFF_MARK_END -> { flush(); inMark = false }
+				else -> segment.append(ch)
+			}
+			flush()
+			doc.insertString(doc.length, "\n", base)
+		}
+
+		/** A character-attribute style with an optional foreground and background. */
+		private fun diffStyle(foreground: Color?, background: Color?) = SimpleAttributeSet().apply {
+			foreground?.let { StyleConstants.setForeground(this, it) }
+			background?.let { StyleConstants.setBackground(this, it) }
 		}
 
 		/** A 50/50 horizontal split with [left] and [right] side by side. */

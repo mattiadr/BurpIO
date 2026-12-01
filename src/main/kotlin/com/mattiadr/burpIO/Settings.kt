@@ -54,6 +54,18 @@ object Settings {
 		"Quick Session | Request Headers to store in a session."
 	)
 
+	/**
+	 * Request Tamper Settings
+	 */
+	val requestTamper_maxDiffSize: Int by sizeSetting(
+		"Max Diff Size", "1m",
+		"Request Tamper | Skip diffing responses larger than this size."
+	)
+	val requestTamper_maxInlineDiffLine: Int by sizeSetting(
+		"Max Inline Diff Line", "10k",
+		"Request Tamper | Skip intraline diff highlighting for lines longer than this."
+	)
+
 	private lateinit var settingsPanel: SettingsPanelWithData
 
 	/**
@@ -116,6 +128,34 @@ object Settings {
 		}) {
 			settingsPanel.getBoolean(name)
 		}
+
+	/**
+	 * Size setting stored as text so the user can use k/m suffixes (e.g. "500k", "2m"); the value is
+	 * returned as an Int in bytes. [default] must be a valid size string, and an invalid user value falls
+	 * back to it.
+	 */
+	private fun sizeSetting(name: String, default: String, description: String? = null) =
+		SettingDelegate(if (description == null) {
+			SettingsPanelSetting.stringSetting(name, default)
+		} else {
+			SettingsPanelSetting.stringSetting(description, name, default)
+		}) {
+			parseSize(settingsPanel.getString(name)) ?: parseSize(default) ?: 0
+		}
+
+	/** Parses a size like "1024", "500k", or "2m" (case-insensitive, k = 1000, m = 1000000) into bytes. */
+	private fun parseSize(raw: String): Int? {
+		val s = raw.trim().lowercase()
+		if (s.isEmpty()) return null
+		val multiplier = when (s.last()) {
+			'k' -> 1_000L
+			'm' -> 1_000_000L
+			else -> 1L
+		}
+		val number = (if (multiplier == 1L) s else s.dropLast(1)).trim()
+		val value = number.toLongOrNull()?.takeIf { it >= 0 } ?: return null
+		return (value * multiplier).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+	}
 
 	private fun listSetting(name: String, values: List<String>, defaultValue: String?, description: String? = null) =
 		SettingDelegate(if (description == null) {
