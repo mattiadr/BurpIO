@@ -12,7 +12,7 @@ repositories {
 
 dependencies {
     implementation(kotlin("stdlib"))
-    compileOnly("net.portswigger.burp.extensions:montoya-api:2026.4")
+    compileOnly("net.portswigger.burp.extensions:montoya-api:2026.7")
 }
 
 kotlin {

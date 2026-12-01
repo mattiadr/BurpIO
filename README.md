@@ -47,6 +47,13 @@ Results are displayed in a table. Double-click a row, or select it and press "Hi
 
 Saves the response body of all selected requests to the filesystem. Filenames and extensions are automatically determined by the path when possible. 
 
+#### Tamper and Replay [Professional Only]
+
+Applies a set of modifications to the selected requests, replays them, and shows the results side-by-side with the originals. Replaying uses Burp's request engine, which is only available in Burp Suite Professional.
+
+In the dialog you build a list of tamper rules. Every rule is applied, in order, to each selected request.
+Use `Ctrl+Enter` to quickly add a new row and `Enter` to replay the selected requests.
+
 ### Quick Session
 
 Keyboard shortcuts to quickly save and load session Headers from request editors. Useful when testing authorization checks to quickly switch between different users.

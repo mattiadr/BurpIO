@@ -2,9 +2,11 @@ package com.mattiadr.burpIO.modules
 
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider
+import com.mattiadr.burpIO.AppContext
 import com.mattiadr.burpIO.contextMenu.CopyAsMarkdown
 import com.mattiadr.burpIO.contextMenu.ExtractStrings
 import com.mattiadr.burpIO.contextMenu.HistorySearch
+import com.mattiadr.burpIO.contextMenu.RequestTamper
 import com.mattiadr.burpIO.contextMenu.SaveResponseBody
 import java.awt.Component
 import java.util.Collections
@@ -24,6 +26,7 @@ class BurpIOMenuItemProvider : ContextMenuItemsProvider {
 			CopyAsMarkdown.setupListMenuItems(menuItems, it)
 			SaveResponseBody.setupMenuItems(menuItems, it)
 			ExtractStrings.setupMenuItems(menuItems, it)
+			if (AppContext.isPro) RequestTamper.setupMenuItems(menuItems, it)
 		}
 
 		// invoked when right-clicking in the message editor
